@@ -1,0 +1,9 @@
+pyspark
+boto3
+python-dotenv
+pandas
+pyarrow
+s3fs
+loguru
+pydantic
+pydantic-settings

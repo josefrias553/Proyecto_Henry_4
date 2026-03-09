@@ -1,0 +1,41 @@
+# Entornos virtuales
+venv/
+.venv/
+env/
+.env/
+
+# Caché de Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Variables de entorno
+.env
+
+# Archivos de datos locales (JSON, CSV, Parquet, etc.)
+data/
+*.csv
+*.parquet
+*.json
+
+# Jupyter Notebooks
+.ipynb_checkpoints/
+
+# Spark / Logs
+logs/
+*.log
+metastore_db/
+derby.log
+spark-warehouse/
+
+# Claves PEM, secretos y credenciales (IMPORTANT)
+*.pem
+credentials.json
+aws_credentials.json
+
+# IDE settings
+.vscode/
+.idea/
+
+# macOS
+.DS_Store

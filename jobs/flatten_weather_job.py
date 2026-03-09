@@ -1,0 +1,299 @@
+"""
+Job 2: Flatten Weather Data — Bronze → Silver
+
+Lee datos parquet generados por Airbyte desde la capa Bronze en S3,
+parsea las columnas JSON serializadas de la API OpenWeather One Call,
+explota el array 'hourly' a registros individuales, y escribe datos
+limpios en la capa Silver del Data Lake.
+
+Estructura Bronze (Airbyte → One Call API 3.0):
+    Cada fila = 1 ciudad con columnas string: hourly, current, daily, etc.
+    El campo 'hourly' contiene un JSON array de 48 pronósticos horarios.
+
+Origen:  s3://renewable-energy-data-lake/bronze/openweather_api/weather_bronze/
+Destino: s3://renewable-energy-data-lake/silver/cleaned_weather_data/
+
+Uso:
+    python jobs/flatten_weather_job.py
+"""
+
+import os
+import sys
+import json
+
+# ── Agregar raíz del proyecto al PYTHONPATH ──────────────────
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+import pyspark
+import pyarrow as pa
+import pyarrow.parquet as pq
+import s3fs
+from pyspark.sql import SparkSession, functions as F
+from pyspark.sql.types import (
+    StructType, StructField, ArrayType,
+    StringType, DoubleType, IntegerType, LongType,
+)
+
+from src.config.settings import settings
+from src.utils.logger import get_logger
+
+
+log = get_logger("flatten_weather_job")
+
+
+# ── Glue table ───────────────────────────────────────────────
+GLUE_SILVER_TABLE = "weather_silver.cleaned_weather_data"
+
+
+# ── Auto-configurar entorno Spark ────────────────────────────
+os.environ.setdefault("SPARK_HOME", os.path.dirname(pyspark.__file__))
+os.environ.setdefault("HADOOP_HOME", os.environ["SPARK_HOME"])
+os.environ["PYSPARK_PYTHON"] = sys.executable
+os.environ["PYSPARK_DRIVER_PYTHON"] = sys.executable
+
+
+# ── Schema del array hourly de OpenWeather One Call API ──────
+WEATHER_ITEM_SCHEMA = StructType([
+    StructField("id", IntegerType()),
+    StructField("main", StringType()),
+    StructField("description", StringType()),
+    StructField("icon", StringType()),
+])
+
+HOURLY_SCHEMA = ArrayType(StructType([
+    StructField("dt", LongType()),
+    StructField("temp", DoubleType()),
+    StructField("feels_like", DoubleType()),
+    StructField("pressure", IntegerType()),
+    StructField("humidity", IntegerType()),
+    StructField("dew_point", DoubleType()),
+    StructField("uvi", DoubleType()),
+    StructField("clouds", IntegerType()),
+    StructField("visibility", IntegerType()),
+    StructField("wind_speed", DoubleType()),
+    StructField("wind_deg", IntegerType()),
+    StructField("wind_gust", DoubleType()),
+    StructField("weather", ArrayType(WEATHER_ITEM_SCHEMA)),
+    StructField("pop", DoubleType()),
+    StructField("rain", StructType([StructField("1h", DoubleType())])),
+    StructField("snow", StructType([StructField("1h", DoubleType())])),
+]))
+
+
+def get_s3_filesystem() -> s3fs.S3FileSystem:
+    """Crea un filesystem S3 autenticado con las credenciales del proyecto."""
+    return s3fs.S3FileSystem(
+        key=settings.aws_access_key_id,
+        secret=settings.aws_secret_access_key,
+        client_kwargs={"region_name": settings.aws_default_region},
+    )
+
+
+def create_spark() -> SparkSession:
+    """Crea SparkSession local con soporte S3A y AWS Glue Catalog."""
+    spark = (
+        SparkSession.builder
+        .appName("FlattenWeatherJob")
+        .master("local[*]")
+        .config("spark.hadoop.fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem")
+        .config("spark.hadoop.fs.s3a.access.key", settings.aws_access_key_id)
+        .config("spark.hadoop.fs.s3a.secret.key", settings.aws_secret_access_key)
+        .config("spark.hadoop.fs.s3a.endpoint",
+                f"s3.{settings.aws_default_region}.amazonaws.com")
+        .config("spark.hadoop.hive.metastore.client.factory.class",
+                "com.amazonaws.glue.catalog.metastore.AWSGlueDataCatalogHiveClientFactory")
+        .config("spark.sql.adaptive.enabled", "true")
+        .config("spark.sql.parquet.mergeSchema", "false")
+        .enableHiveSupport()
+        .getOrCreate()
+    )
+    spark.sparkContext.setLogLevel("WARN")
+    return spark
+
+
+def flatten_weather_data():
+    """
+    Job principal: aplana datos meteorológicos de Bronze a Silver.
+
+    Pasos:
+    1. Lee parquet desde Bronze vía s3fs (2 filas: 1 por ciudad)
+    2. Parsea la columna 'hourly' (JSON string → array de structs)
+    3. Explota el array a registros individuales (48 por ciudad)
+    4. Aplana los campos nested (weather[0])
+    5. Agrega columnas temporales derivadas
+    6. Escribe en Silver como Parquet particionado
+    """
+    log.info("=" * 60)
+    log.info("INICIO — Flatten Weather Data Job (Bronze → Silver)")
+    log.info("=" * 60)
+
+    # ── 1. Crear SparkSession y S3 filesystem ────────────────
+    spark = create_spark()
+    fs = get_s3_filesystem()
+    log.info(f"SparkSession creada — Spark v{spark.version}")
+
+    # ── 2. Leer datos desde Bronze vía s3fs/pyarrow ──────────
+    bronze_path = f"{settings.s3_bucket}/bronze/openweather_api/weather_bronze/"
+    log.info(f"Leyendo datos de Bronze: s3://{bronze_path}")
+
+    table = pq.ParquetDataset(bronze_path, filesystem=fs).read()
+    pdf = table.to_pandas()
+    log.info(f"Filas en Bronze (ciudades): {len(pdf):,}")
+    log.info(f"Columnas: {list(pdf.columns)}")
+
+    # Convertir a Spark DataFrame
+    df_raw = spark.createDataFrame(pdf)
+    log.info("Schema original:")
+    df_raw.printSchema()
+
+    # ── 3. Parsear JSON del campo 'hourly' ───────────────────
+    log.info("Parseando columna 'hourly' (JSON string → array de structs)...")
+
+    df_parsed = df_raw.withColumn(
+        "hourly_parsed",
+        F.from_json(F.col("hourly"), HOURLY_SCHEMA)
+    )
+
+    # ── 4. Explotar array hourly a registros individuales ─────
+    log.info("Explotando array 'hourly' a registros individuales...")
+
+    df_exploded = (
+        df_parsed
+        .select(
+            F.col("lat").cast(DoubleType()).alias("latitude"),
+            F.col("lon").cast(DoubleType()).alias("longitude"),
+            F.col("timezone").alias("timezone_name"),
+            F.col("timezone_offset").cast(IntegerType()).alias("timezone_offset"),
+            F.explode("hourly_parsed").alias("h"),
+        )
+    )
+
+    total_exploded = df_exploded.count()
+    log.info(f"Registros después de explode: {total_exploded:,}")
+
+    # ── 5. Flatten de cada registro horario ───────────────────
+    log.info("Aplicando flatten de estructuras...")
+
+    df_flat = df_exploded.select(
+        # Timestamp
+        F.col("h.dt").alias("dt_epoch"),
+        F.from_unixtime(F.col("h.dt")).cast("timestamp").alias("timestamp_utc"),
+
+        # Ubicación
+        F.col("latitude"),
+        F.col("longitude"),
+        F.col("timezone_name"),
+        F.col("timezone_offset"),
+
+        # Datos meteorológicos principales
+        F.col("h.temp").alias("temperature"),
+        F.col("h.feels_like").alias("feels_like"),
+        F.col("h.pressure").alias("pressure"),
+        F.col("h.humidity").alias("humidity"),
+        F.col("h.dew_point").alias("dew_point"),
+
+        # Nubes y visibilidad
+        F.col("h.clouds").alias("clouds_coverage"),
+        F.col("h.visibility").alias("visibility"),
+
+        # Viento
+        F.col("h.wind_speed").alias("wind_speed"),
+        F.col("h.wind_deg").alias("wind_direction"),
+        F.col("h.wind_gust").alias("wind_gust"),
+
+        # Índice UV
+        F.col("h.uvi").alias("uv_index"),
+
+        # Probabilidad de precipitación
+        F.col("h.pop").alias("precipitation_probability"),
+
+        # Lluvia y nieve
+        F.coalesce(F.col("h.rain.1h"), F.lit(0.0)).alias("rain_1h"),
+        F.coalesce(F.col("h.snow.1h"), F.lit(0.0)).alias("snow_1h"),
+
+        # Condición climática (weather[0])
+        F.col("h.weather").getItem(0).getField("id").alias("weather_condition_id"),
+        F.col("h.weather").getItem(0).getField("main").alias("weather_main"),
+        F.col("h.weather").getItem(0).getField("description").alias("weather_description"),
+        F.col("h.weather").getItem(0).getField("icon").alias("weather_icon"),
+    )
+
+    # ── 6. Derivar nombre de ciudad desde coordenadas ─────────
+    log.info("Derivando city_name desde coordenadas...")
+
+    df_flat = df_flat.withColumn(
+        "city_name",
+        F.when(F.col("latitude") < 0, "Patagonia")
+         .when(F.col("latitude") > 10, "Riohacha")
+         .otherwise("Unknown")
+    )
+
+    # ── 7. Agregar columnas temporales derivadas ─────────────
+    log.info("Agregando columnas temporales derivadas...")
+
+    df_enriched = df_flat.withColumns({
+        "date":        F.to_date("timestamp_utc"),
+        "hour":        F.hour("timestamp_utc"),
+        "day_of_week": F.dayofweek("timestamp_utc"),
+        "month":       F.month("timestamp_utc"),
+        "year":        F.year("timestamp_utc"),
+        "is_daytime":  F.when(
+            F.col("weather_icon").rlike("d$"), True
+        ).otherwise(False),
+    })
+
+    # ── 8. Limpieza final ────────────────────────────────────
+    log.info("Eliminando registros con timestamp nulo...")
+    df_clean = df_enriched.filter(F.col("timestamp_utc").isNotNull())
+
+    total_records = df_clean.count()
+    log.info(f"Total registros procesados: {total_records:,}")
+    log.info("Schema final:")
+    df_clean.printSchema()
+    df_clean.show(5, truncate=False)
+
+    # ── 9. Deduplicación incremental ──────────────────────────
+    log.info("Aplicando deduplicación incremental...")
+    df_deduped = df_clean.dropDuplicates(["city_name", "dt_epoch"])
+
+    try:
+        df_existing = spark.table(GLUE_SILVER_TABLE).select("city_name", "dt_epoch")
+        df_new = df_deduped.join(df_existing, ["city_name", "dt_epoch"], "left_anti")
+        new_count = df_new.count()
+        log.info(f"Registros nuevos (después de deduplicación): {new_count:,}")
+    except Exception:
+        df_new = df_deduped
+        new_count = df_new.count()
+        log.info(f"Tabla no existe en Glue — carga inicial ({new_count:,} registros)")
+
+    if new_count == 0:
+        log.info("No hay registros nuevos para insertar. Finalizando.")
+    else:
+        # ── 10. Escribir en Silver y registrar en Glue ───────────
+        silver_s3a = f"{settings.s3_base_path}/silver/cleaned_weather_data/"
+        log.info(f"Escribiendo datos en Silver: {silver_s3a}")
+        log.info(f"Registrando tabla en Glue: {GLUE_SILVER_TABLE}")
+
+        (
+            df_new
+            .write
+            .mode("append")
+            .format("parquet")
+            .partitionBy("city_name", "year", "month")
+            .option("path", silver_s3a)
+            .saveAsTable(GLUE_SILVER_TABLE)
+        )
+
+        log.info(f"Tabla registrada en Glue: {GLUE_SILVER_TABLE}")
+
+    log.info("=" * 60)
+    log.info("FIN — Flatten Weather Data Job completado exitosamente")
+    log.info(f"    Registros procesados: {total_records:,}")
+    log.info(f"    Tabla Glue: {GLUE_SILVER_TABLE}")
+    log.info("=" * 60)
+
+    spark.stop()
+
+
+if __name__ == "__main__":
+    flatten_weather_data()
