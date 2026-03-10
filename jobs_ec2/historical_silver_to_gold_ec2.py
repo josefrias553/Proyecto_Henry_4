@@ -56,14 +56,11 @@ def create_spark() -> SparkSession:
         .config("spark.hadoop.fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem")
         .config("spark.hadoop.fs.s3a.aws.credentials.provider",
                 "com.amazonaws.auth.InstanceProfileCredentialsProvider")
-        .config("spark.hadoop.hive.metastore.client.factory.class",
-                "com.amazonaws.glue.catalog.metastore.AWSGlueDataCatalogHiveClientFactory")
         .config("spark.sql.parquet.datetimeRebaseModeInRead", "LEGACY")
         .config("spark.sql.parquet.int96RebaseModeInRead", "LEGACY")
         .config("spark.sql.parquet.enableVectorizedReader", "false")
         .config("spark.sql.adaptive.enabled", "true")
         .config("spark.sql.shuffle.partitions", "8")
-        .enableHiveSupport()
         .getOrCreate()
     )
     spark.sparkContext.setLogLevel("WARN")
@@ -271,7 +268,7 @@ def update_energy_metrics():
         df_deduped = df_gold.dropDuplicates(["city_name", "dt_epoch"])
 
         try:
-            df_existing = spark.table(GLUE_GOLD_TABLE).select("city_name", "dt_epoch")
+            df_existing = spark.read.parquet(S3_GOLD).select("city_name", "dt_epoch")
             df_new = df_deduped.join(df_existing, ["city_name", "dt_epoch"], "left_anti")
             new_count = df_new.count()
             log.info(f"Registros nuevos (después de deduplicación): {new_count:,}")
@@ -294,8 +291,17 @@ def update_energy_metrics():
                 .mode("append")
                 .format("parquet")
                 .partitionBy("city_name", "year", "month")
-                .option("path", S3_GOLD)
-                .saveAsTable(GLUE_GOLD_TABLE)
+                .save(S3_GOLD)
+            )
+
+            import awswrangler as wr
+            log.info(f"Registrando tabla en Glue con awswrangler: {GLUE_GOLD_TABLE}")
+            wr.s3.store_parquet_metadata(
+                path=S3_GOLD.replace("s3a://", "s3://"),
+                database="weather_gold",
+                table="analytics_energy_metrics",
+                dataset=True,
+                mode="append"
             )
 
             log.info(f"Tabla registrada en Glue: {GLUE_GOLD_TABLE}")

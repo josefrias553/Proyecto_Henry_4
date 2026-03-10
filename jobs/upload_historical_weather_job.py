@@ -91,21 +91,16 @@ HISTORICAL_SCHEMA = StructType([
 
 
 def create_spark() -> SparkSession:
-    """Crea SparkSession local con soporte S3A y AWS Glue Catalog."""
+    """Crea SparkSession local con soporte S3A."""
     spark = (
         SparkSession.builder
         .appName("UploadHistoricalWeatherJob")
         .master("local[*]")
         .config("spark.hadoop.fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem")
-        .config("spark.hadoop.fs.s3a.access.key", settings.aws_access_key_id)
-        .config("spark.hadoop.fs.s3a.secret.key", settings.aws_secret_access_key)
-        .config("spark.hadoop.fs.s3a.endpoint",
-                f"s3.{settings.aws_default_region}.amazonaws.com")
-        .config("spark.hadoop.hive.metastore.client.factory.class",
-                "com.amazonaws.glue.catalog.metastore.AWSGlueDataCatalogHiveClientFactory")
+        .config("spark.hadoop.fs.s3a.aws.credentials.provider",
+                "com.amazonaws.auth.InstanceProfileCredentialsProvider")
         .config("spark.sql.adaptive.enabled", "true")
         .config("spark.sql.shuffle.partitions", "8")
-        .enableHiveSupport()
         .getOrCreate()
     )
     spark.sparkContext.setLogLevel("WARN")
@@ -186,7 +181,7 @@ def upload_historical_data():
     log.info(f"Registros después de deduplicación: {dedup_count:,}")
 
     # ── 7. Escribir en Bronze y registrar en Glue ────────────
-    bronze_s3a = f"{settings.s3_base_path}/bronze/historical_json/"
+    bronze_s3a = f"{S3_BASE_PATH}/bronze/historical_json/"
     log.info(f"Escribiendo en Bronze: {bronze_s3a}")
     log.info(f"Registrando tabla en Glue: {GLUE_BRONZE_TABLE}")
 
@@ -204,8 +199,20 @@ def upload_historical_data():
         .mode("overwrite")
         .format("parquet")
         .partitionBy("city_name")
-        .option("path", bronze_s3a)
-        .saveAsTable(GLUE_BRONZE_TABLE)
+        .save(bronze_s3a)
+    )
+
+    import awswrangler as wr
+    s3_path = bronze_s3a.replace("s3a://", "s3://")
+    try:
+        wr.catalog.delete_table_if_exists(database="weather_bronze", table="historical_weather")
+    except Exception:
+        pass
+    columns_types, partitions_types = wr.s3.store_parquet_metadata(
+        path=s3_path,
+        database="weather_bronze",
+        table="historical_weather",
+        dataset=True
     )
 
     log.info(f"Tabla registrada en Glue: {GLUE_BRONZE_TABLE}")

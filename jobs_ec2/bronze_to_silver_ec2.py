@@ -84,8 +84,6 @@ def create_spark() -> SparkSession:
         .config("spark.hadoop.fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem")
         .config("spark.hadoop.fs.s3a.aws.credentials.provider",
                 "com.amazonaws.auth.InstanceProfileCredentialsProvider")
-        .config("spark.hadoop.hive.metastore.client.factory.class",
-                "com.amazonaws.glue.catalog.metastore.AWSGlueDataCatalogHiveClientFactory")
         .config("spark.sql.parquet.datetimeRebaseModeInRead", "LEGACY")
         .config("spark.sql.parquet.int96RebaseModeInRead", "LEGACY")
         .config("spark.sql.parquet.enableVectorizedReader", "false")
@@ -124,7 +122,7 @@ def flatten_weather_data():
 
         # ── 2. Leer datos desde Bronze ───────────────────────────
         log.info(f"Leyendo datos de Bronze: {S3_BRONZE_WEATHER}")
-        df_raw = spark.read.parquet(S3_BRONZE_WEATHER)
+        df_raw = spark.read.option("recursiveFileLookup", "true").parquet(S3_BRONZE_WEATHER)
 
         input_count = df_raw.count()
         log.info(f"Filas en Bronze (ciudades): {input_count:,}")
@@ -255,7 +253,7 @@ def flatten_weather_data():
         df_deduped = df_clean.dropDuplicates(["city_name", "dt_epoch"])
 
         try:
-            df_existing = spark.table(GLUE_SILVER_TABLE).select("city_name", "dt_epoch")
+            df_existing = spark.read.parquet(S3_SILVER).select("city_name", "dt_epoch")
             df_new = df_deduped.join(df_existing, ["city_name", "dt_epoch"], "left_anti")
             new_count = df_new.count()
             log.info(f"Registros nuevos (después de deduplicación): {new_count:,}")
@@ -277,8 +275,18 @@ def flatten_weather_data():
                 .mode("append")
                 .format("parquet")
                 .partitionBy("city_name", "year", "month")
-                .option("path", S3_SILVER)
-                .saveAsTable(GLUE_SILVER_TABLE)
+                .save(S3_SILVER)
+            )
+
+            # Usar AWS Wrangler (Boto3) para registrar/actualizar el catálogo
+            import awswrangler as wr
+            log.info(f"Registrando tabla en Glue con awswrangler: {GLUE_SILVER_TABLE}")
+            wr.s3.store_parquet_metadata(
+                path=S3_SILVER.replace("s3a://", "s3://"),
+                database="weather_silver",
+                table="cleaned_weather_data",
+                dataset=True,
+                mode="append"
             )
 
             log.info(f"Tabla registrada en Glue: {GLUE_SILVER_TABLE}")

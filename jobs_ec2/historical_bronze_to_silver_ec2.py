@@ -86,8 +86,6 @@ def create_spark() -> SparkSession:
         .config("spark.hadoop.fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem")
         .config("spark.hadoop.fs.s3a.aws.credentials.provider",
                 "com.amazonaws.auth.InstanceProfileCredentialsProvider")
-        .config("spark.hadoop.hive.metastore.client.factory.class",
-                "com.amazonaws.glue.catalog.metastore.AWSGlueDataCatalogHiveClientFactory")
         .config("spark.sql.parquet.datetimeRebaseModeInRead", "LEGACY")
         .config("spark.sql.parquet.int96RebaseModeInRead", "LEGACY")
         .config("spark.sql.parquet.enableVectorizedReader", "false")
@@ -126,26 +124,31 @@ def process_historical_data():
 
         # ── 2. Leer datos desde Bronze con Schema Explícito ───────────────
         log.info(f"Leyendo datos de Bronze: {S3_BRONZE_HISTORICAL}")
-        # Evitamos el error TIMESTAMP(NANOS) de PyArrow forzando el schema en la lectura
+        # Schema explícito que coincide con lo escrito por upload_historical_weather_job.py
+        # Nota: ingestion_timestamp se omite porque tiene TIMESTAMP(NANOS) incompatible
+        #       city_name es columna de partición (Hive-style), Spark la agrega automáticamente
         raw_schema = StructType([
-            StructField("dt", TimestampType(), True),
-            StructField("lat", DoubleType(), True),
-            StructField("lon", DoubleType(), True),
-            StructField("timezone", StringType(), True),
-            StructField("timezone_offset", IntegerType(), True),
+            StructField("dt", LongType(), True),
+            StructField("dt_iso", StringType(), True),
+            StructField("timezone", IntegerType(), True),
             StructField("main", StringType(), True),
             StructField("clouds", StringType(), True),
+            StructField("weather", StringType(), True),
             StructField("wind", StringType(), True),
-            StructField("visibility", IntegerType(), True),
-            StructField("pop", DoubleType(), True),
+            StructField("lat", DoubleType(), True),
+            StructField("lon", DoubleType(), True),
             StructField("rain", StringType(), True),
             StructField("snow", StringType(), True),
-            StructField("weather", StringType(), True),
             StructField("uv_index", DoubleType(), True),
-            StructField("city_name", StringType(), True)
+            StructField("source", StringType(), True),
         ])
 
-        df_raw = spark.read.schema(raw_schema).parquet(S3_BRONZE_HISTORICAL)
+        df_raw = (
+            spark.read
+            .schema(raw_schema)
+            .option("basePath", S3_BRONZE_HISTORICAL)
+            .parquet(S3_BRONZE_HISTORICAL)
+        )
 
         input_count = df_raw.count()
         log.info(f"Registros leídos desde Bronze: {input_count:,}")
@@ -157,18 +160,7 @@ def process_historical_data():
         log.info("Schema de Bronze:")
         df_raw.printSchema()
 
-        # ── Registrar tabla Bronze en Glue ────────────────────────
-        log.info(f"Registrando tabla Bronze en Glue: {GLUE_BRONZE_TABLE}")
-        (
-            df_raw
-            .write
-            .mode("overwrite")
-            .format("parquet")
-            .partitionBy("city_name")
-            .option("path", S3_BRONZE_HISTORICAL)
-            .saveAsTable(GLUE_BRONZE_TABLE)
-        )
-        log.info(f"Tabla registrada en Glue: {GLUE_BRONZE_TABLE}")
+        # Nota: La tabla Bronze ya fue registrada por upload_historical_weather_job.py
 
         # ── 3. Parsear columnas JSON string → struct ─────────────
         log.info("Parseando columnas JSON de Bronze...")
@@ -284,7 +276,7 @@ def process_historical_data():
         df_deduped = df_clean.dropDuplicates(["city_name", "dt_epoch"])
 
         try:
-            df_existing = spark.table(GLUE_SILVER_TABLE).select("city_name", "dt_epoch")
+            df_existing = spark.read.parquet(S3_SILVER).select("city_name", "dt_epoch")
             df_new = df_deduped.join(df_existing, ["city_name", "dt_epoch"], "left_anti")
             new_count = df_new.count()
             log.info(f"Registros nuevos (después de deduplicación): {new_count:,}")
@@ -307,8 +299,16 @@ def process_historical_data():
                 .mode("append")
                 .format("parquet")
                 .partitionBy("city_name", "year", "month")
-                .option("path", S3_SILVER)
-                .saveAsTable(GLUE_SILVER_TABLE)
+                .save(S3_SILVER)
+            )
+
+            import awswrangler as wr
+            wr.s3.store_parquet_metadata(
+                path=S3_SILVER.replace("s3a://", "s3://"),
+                database="weather_silver",
+                table="cleaned_weather_data",
+                dataset=True,
+                mode="append"
             )
 
             log.info(f"Tabla registrada en Glue: {GLUE_SILVER_TABLE}")
