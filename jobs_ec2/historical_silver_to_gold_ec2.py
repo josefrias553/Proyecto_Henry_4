@@ -19,6 +19,7 @@ from datetime import datetime
 
 from pyspark.sql import SparkSession, functions as F
 from pyspark.sql.window import Window
+from delta.tables import DeltaTable
 
 # ─── Logging ────────────────────────────────────────────────
 logging.basicConfig(
@@ -56,6 +57,9 @@ def create_spark() -> SparkSession:
         .config("spark.hadoop.fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem")
         .config("spark.hadoop.fs.s3a.aws.credentials.provider",
                 "com.amazonaws.auth.InstanceProfileCredentialsProvider")
+        .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
+        .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
+        .config("spark.databricks.delta.retentionDurationCheck.enabled", "false")
         .config("spark.sql.parquet.datetimeRebaseModeInRead", "LEGACY")
         .config("spark.sql.parquet.int96RebaseModeInRead", "LEGACY")
         .config("spark.sql.parquet.enableVectorizedReader", "false")
@@ -263,48 +267,47 @@ def update_energy_metrics():
             F.col("rank") <= 5
         ).orderBy("city_name", "rank").show(truncate=False)
 
-        # ── 6. Deduplicación incremental ─────────────────────────
-        log.info("Aplicando deduplicación incremental...")
+        # ── 6. Delta Lake MERGE (Upsert) Resolviendo Idempotencia ───
+        log.info("Aplicando Delta Lake MERGE (Upsert)...")
         df_deduped = df_gold.dropDuplicates(["city_name", "dt_epoch"])
 
-        try:
-            df_existing = spark.read.parquet(S3_GOLD).select("city_name", "dt_epoch")
-            df_new = df_deduped.join(df_existing, ["city_name", "dt_epoch"], "left_anti")
-            new_count = df_new.count()
-            log.info(f"Registros nuevos (después de deduplicación): {new_count:,}")
-        except Exception:
-            df_new = df_deduped
-            new_count = df_new.count()
-            log.info(f"Tabla no existe en Glue — carga inicial ({new_count:,} registros)")
-
-        if new_count == 0:
-            log.info("No hay registros nuevos para insertar. Finalizando.")
-        else:
-            # ── 7. Escribir en Gold y registrar tabla en Glue ────────
-            log.info(f"Escribiendo Gold unificado: {S3_GOLD}")
-            log.info(f"Registrando tabla en Glue: {GLUE_GOLD_TABLE}")
-
+        if DeltaTable.isDeltaTable(spark, S3_GOLD):
+            log.info(f"Tabla Delta detectada en {S3_GOLD}. Haciendo MERGE...")
+            delta_target = DeltaTable.forPath(spark, S3_GOLD)
+            
             (
-                df_new
-                .repartition("city_name")
+                delta_target.alias("target")
+                .merge(
+                    df_deduped.alias("source"),
+                    "target.city_name = source.city_name AND target.dt_epoch = source.dt_epoch"
+                )
+                .whenMatchedUpdateAll()
+                .whenNotMatchedInsertAll()
+                .execute()
+            )
+            log.info("MERGE completado exitosamente.")
+        else:
+            log.info("Carga inicial detectada. Guardando tabla Delta...")
+            (
+                df_deduped.repartition("city_name")
                 .write
-                .mode("append")
-                .format("parquet")
+                .format("delta")
+                .mode("overwrite")
                 .partitionBy("city_name", "year", "month")
                 .save(S3_GOLD)
             )
 
-            import awswrangler as wr
-            log.info(f"Registrando tabla en Glue con awswrangler: {GLUE_GOLD_TABLE}")
-            wr.s3.store_parquet_metadata(
-                path=S3_GOLD.replace("s3a://", "s3://"),
-                database="weather_gold",
-                table="analytics_energy_metrics",
-                dataset=True,
-                mode="append"
-            )
-
-            log.info(f"Tabla registrada en Glue: {GLUE_GOLD_TABLE}")
+        # ── 7. Registrar Metadatos en AWS Glue ──
+        try:
+            spark.sql(f"CREATE SCHEMA IF NOT EXISTS weather_gold")
+            spark.sql(f"""
+                CREATE TABLE IF NOT EXISTS {GLUE_GOLD_TABLE}
+                USING DELTA
+                LOCATION '{S3_GOLD}'
+            """)
+            log.info(f"Tabla Delta registrada/verificada en AWS Glue: {GLUE_GOLD_TABLE}")
+        except Exception as e:
+            log.warning(f"Aviso de AWS Glue: {e}")
 
         # ── Resumen final ────────────────────────────────────────
         end_time = datetime.now()

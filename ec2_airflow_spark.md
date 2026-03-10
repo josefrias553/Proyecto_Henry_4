@@ -145,7 +145,7 @@ Documentación completa del proceso de configuración de una instancia EC2 como 
 
 | Parámetro | Valor |
 |---|---|
-| **IP Pública** | `98.93.161.163` |
+| **IP Pública** | `[IP_ADDRESS]` |
 | **SO** | Ubuntu 24.04 LTS |
 | **Tipo de instancia** | `t3.large` (8GB RAM recomendado) |
 | **Almacenamiento** | 20GB+ gp3 |
@@ -160,7 +160,8 @@ El pipeline consta de **4 Spark jobs** en la carpeta `jobs_ec2/`, adaptados para
 - **S3A connector** nativo (sin `s3fs`/`pyarrow`)
 - **IAM Role** para autenticación (sin access keys)
 - **AWS Glue Data Catalog** como metastore Hive
-- **Deduplicación incremental** (`dropDuplicates` + `left_anti` join)
+- **Arquitectura Delta Lakehouse** (`delta-spark`, ACID, MERGE)
+- **Deduplicación incremental** con Upserts (`MERGE` idempotente)
 
 | Job | Acción | Tabla Glue | Modo |
 |---|---|---|---|
@@ -169,43 +170,59 @@ El pipeline consta de **4 Spark jobs** en la carpeta `jobs_ec2/`, adaptados para
 | `historical_bronze_to_silver_ec2.py` | Historical Bronze → Silver | `weather_bronze.historical_weather` + Silver | overwrite / append |
 | `historical_silver_to_gold_ec2.py` | Unified Silver → Gold | `weather_gold.analytics_energy_metrics` | append |
 
-### Configuración de SparkSession (EC2)
+### Configuración de SparkSession (EC2 con Delta Lake)
 
 ```python
 spark = (
     SparkSession.builder
     .appName("JobName_EC2")
-    .config("spark.hadoop.fs.s3a.impl",
-            "org.apache.hadoop.fs.s3a.S3AFileSystem")
-    .config("spark.hadoop.fs.s3a.aws.credentials.provider",
-            "com.amazonaws.auth.InstanceProfileCredentialsProvider")
-    .config("spark.hadoop.hive.metastore.client.factory.class",
-            "com.amazonaws.glue.catalog.metastore.AWSGlueDataCatalogHiveClientFactory")
+    .config("spark.hadoop.fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem")
+    .config("spark.hadoop.fs.s3a.aws.credentials.provider", "com.amazonaws.auth.InstanceProfileCredentialsProvider")
+    .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
+    .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
+    .config("spark.databricks.delta.retentionDurationCheck.enabled", "false")
     .enableHiveSupport()
     .getOrCreate()
 )
 ```
 
-### Patrón de Escritura Incremental
+### Patrón de Escritura Incremental con Delta Lake (MERGE Upsert)
 
 ```python
+from delta.tables import DeltaTable
+
 # 1. Deduplicar dentro del batch
-df_deduped = df.dropDuplicates(["city_name", "dt_epoch"])
+df_deduped = df_clean.dropDuplicates(["city_name", "dt_epoch"])
 
-# 2. Anti-join contra datos existentes en Glue
-try:
-    df_existing = spark.table(GLUE_TABLE).select("city_name", "dt_epoch")
-    df_new = df_deduped.join(df_existing, ["city_name", "dt_epoch"], "left_anti")
-except Exception:
-    df_new = df_deduped  # Primera ejecución
+# 2. Delta MERGE idempotente
+if DeltaTable.isDeltaTable(spark, S3_PATH):
+    delta_target = DeltaTable.forPath(spark, S3_PATH)
+    (
+        delta_target.alias("target")
+        .merge(
+            df_deduped.alias("source"),
+            "target.city_name = source.city_name AND target.dt_epoch = source.dt_epoch"
+        )
+        .whenMatchedUpdateAll()
+        .whenNotMatchedInsertAll()
+        .execute()
+    )
+else:
+    (
+        df_deduped.write
+        .format("delta")
+        .mode("overwrite")
+        .partitionBy("city_name", "year", "month")
+        .save(S3_PATH)
+    )
 
-# 3. Escribir y registrar en Glue
-df_new.write \
-    .mode("append") \
-    .format("parquet") \
-    .partitionBy("city_name", "year", "month") \
-    .option("path", S3_PATH) \
-    .saveAsTable(GLUE_TABLE)
+# 3. Registrar en AWS Glue
+spark.sql(f"CREATE SCHEMA IF NOT EXISTS weather_silver")
+spark.sql(f"""
+    CREATE TABLE IF NOT EXISTS {GLUE_TABLE}
+    USING DELTA
+    LOCATION '{S3_PATH}'
+""")
 ```
 
 ---
@@ -387,7 +404,7 @@ volumes:
 
 ## DAG de Airflow
 
-El DAG `weather_data_pipeline` orquesta los 4 Spark jobs con `spark-submit`:
+El DAG `weather_data_pipeline` orquesta los 4 Spark jobs optimizado para EC2 (aislamiento de recursos):
 
 ```python
 from datetime import datetime, timedelta
@@ -397,18 +414,27 @@ from airflow.operators.bash import BashOperator
 SPARK_JOBS_PATH = "/opt/airflow/dags/spark_jobs"
 SPARK_SUBMIT_CMD = (
     "spark-submit "
-    "--master local[*] "
-    "--packages org.apache.hadoop:hadoop-aws:3.3.4,"
-    "com.amazonaws:aws-java-sdk-bundle:1.12.262 "
+    "--master local[1] "
+    "--packages org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.262,io.delta:delta-spark_2.12:3.1.0 "
+    "--conf spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension "
+    "--conf spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog "
+    "--conf spark.databricks.delta.retentionDurationCheck.enabled=false "
     "--conf spark.driver.memory=2g "
 )
 
+default_args = {
+    'owner': 'data-engineering',
+    'retries': 2,
+    'retry_delay': timedelta(minutes=3),
+}
+
 with DAG(
     dag_id="weather_data_pipeline",
+    default_args=default_args,
     schedule_interval="@daily",
     start_date=datetime(2026, 3, 1),
     catchup=False,
-    tags=["weather", "data-lake", "spark"],
+    max_active_tasks=1,
 ) as dag:
 
     t1 = BashOperator(
@@ -428,17 +454,14 @@ with DAG(
         bash_command=f"{SPARK_SUBMIT_CMD} {SPARK_JOBS_PATH}/historical_silver_to_gold_ec2.py",
     )
 
-    # Dependencias
-    t1 >> t2                   # Forecast:   Bronze → Silver → Gold
-    t3 >> t4                   # Historical: Bronze → Silver → Gold
+    # Dependencias secuenciales
+    t1 >> t2 >> t3 >> t4
 ```
 
 ### Grafo de Dependencias
 
 ```
-bronze_to_silver ──────────────► silver_to_gold
-
-historical_bronze_to_silver ───► historical_silver_to_gold
+bronze_to_silver ──► silver_to_gold ──► historical_bronze_to_silver ──► historical_silver_to_gold
 ```
 
 ---
@@ -503,7 +526,7 @@ curl http://localhost:8080/health   # {"metadatabase": {"status": "healthy"}, ..
 
 | Parámetro | Valor |
 |---|---|
-| **URL** | `http://98.93.161.163:8080` |
+| **URL** | `http://<IP_ADDRESS>:8080` |
 | **Usuario** | `airflow` |
 | **Contraseña** | `airflow` |
 
